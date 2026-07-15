@@ -1,4 +1,9 @@
-.aider*
-.repomap*
-.venv
+.venv/
 __pycache__/
+*.pyc
+*.log
+.DS_Store
+
+# In-memory mapping engine index caches
+.repomap.tags.cache.v1/
+.aider.tags.cache.v4/
