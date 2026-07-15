@@ -17,6 +17,7 @@ from grep_ast import TreeContext
 from utils import count_tokens, read_text, Tag
 from scm import get_scm_fname
 from importance import filter_important_files
+from tree_sitter import QueryCursor, Query
 
 
 @dataclass
@@ -185,7 +186,6 @@ class RepoMap:
         try:
             from grep_ast import filename_to_lang
             from grep_ast.tsl import get_language, get_parser
-            from tree_sitter import QueryCursor
         except ImportError:
             print("Error: grep-ast is required. Install with: pip install grep-ast")
             sys.exit(1)
@@ -217,7 +217,7 @@ class RepoMap:
             if not query_text:
                 return []
             
-            query = language.query(query_text)
+            query = Query(language, query_text.encode('utf-8'))
             cursor = QueryCursor(query)
             captures = cursor.captures(tree.root_node)
             
@@ -339,6 +339,13 @@ class RepoMap:
                     if ref_fname != def_fname:
                         G.add_edge(ref_fname, def_fname, name=name)
         
+        file_report = FileReport(
+            excluded=excluded,
+            definition_matches=total_definitions,
+            reference_matches=total_references,
+            total_files_considered=len(all_fnames)
+        )
+
         if not G.nodes():
             return [], file_report
         
@@ -360,25 +367,16 @@ class RepoMap:
             elif fname not in included:
                 excluded[fname] = "[NOT PROCESSED] File not included in final processing"
         
-        # Create file report
-        file_report = FileReport(
-            excluded=excluded,
-            definition_matches=total_definitions,
-            reference_matches=total_references,
-            total_files_considered=len(all_fnames)
-        )
-        
         # Collect and rank tags
         ranked_tags = []
-        
         for fname in included:
             rel_fname = self.get_rel_fname(fname)
             file_rank = ranks.get(rel_fname, 0.0)
-
-            # Exclude files with low Page Rank if exclude_unranked is True
-            if self.exclude_unranked and file_rank <= 0.0001:  # Use a small threshold to exclude near-zero ranks
-                continue
             
+            # Exclude files with low Page Rank
+            if self.exclude_unranked and file_rank <= 0.0001:
+                continue
+                
             tags = self.get_tags(fname, rel_fname)
             for tag in tags:
                 if tag.kind == "def":
@@ -390,15 +388,13 @@ class RepoMap:
                         boost *= 5.0
                     if rel_fname in chat_rel_fnames:
                         boost *= 20.0
-                    
                     final_rank = file_rank * boost
                     ranked_tags.append((final_rank, tag))
         
         # Sort by rank (descending)
         ranked_tags.sort(key=lambda x: x[0], reverse=True)
-        
         return ranked_tags, file_report
-    
+
     def render_tree(self, abs_fname: str, rel_fname: str, lois: List[int]) -> str:
         """Render a code snippet with specific lines of interest."""
         code = self.read_text_func_internal(abs_fname)
@@ -409,24 +405,19 @@ class RepoMap:
         try:
             if rel_fname not in self.tree_context_cache:
                 self.tree_context_cache[rel_fname] = TreeContext(
-                    rel_fname,
-                    code,
-                    color=False
+                    rel_fname, code, color=False
                 )
-            
             tree_context = self.tree_context_cache[rel_fname]
             return tree_context.format(lois)
         except Exception:
             # Fallback to simple line extraction
             lines = code.splitlines()
             result_lines = [f"{rel_fname}:"]
-            
             for loi in sorted(set(lois)):
                 if 1 <= loi <= len(lines):
                     result_lines.append(f"{loi:4d}: {lines[loi-1]}")
-            
             return "\n".join(result_lines)
-    
+
     def to_tree(self, tags: List[Tuple[float, Tag]], chat_rel_fnames: Set[str]) -> str:
         """Convert ranked tags to formatted tree output."""
         if not tags:
@@ -445,7 +436,6 @@ class RepoMap:
         )
         
         tree_parts = []
-        
         for rel_fname, file_tag_list in sorted_files:
             # Get lines of interest
             lois = [tag.line for rank, tag in file_tag_list]
@@ -463,15 +453,14 @@ class RepoMap:
                 rendered_lines = rendered.splitlines()
                 first_line = rendered_lines[0]
                 code_lines = rendered_lines[1:]
-                
                 tree_parts.append(
                     f"{first_line}\n"
-                    f"(Rank value: {max_rank:.4f})\n\n" # Added an extra newline here
+                    f"(Rank value: {max_rank:.4f})\n\n"
                     + "\n".join(code_lines)
                 )
         
         return "\n\n".join(tree_parts)
-    
+
     def get_ranked_tags_map(
         self,
         chat_fnames: List[str],
@@ -480,7 +469,7 @@ class RepoMap:
         mentioned_fnames: Optional[Set[str]] = None,
         mentioned_idents: Optional[Set[str]] = None,
         force_refresh: bool = False
-    ) -> Optional[str]:
+    ) -> Tuple[Optional[str], FileReport]:
         """Get the ranked tags map with caching."""
         cache_key = (
             tuple(sorted(chat_fnames)),
@@ -489,128 +478,42 @@ class RepoMap:
             tuple(sorted(mentioned_fnames or [])),
             tuple(sorted(mentioned_idents or [])),
         )
-        
         if not force_refresh and cache_key in self.map_cache:
             return self.map_cache[cache_key]
         
-        result = self.get_ranked_tags_map_uncached(
-            chat_fnames, other_fnames, max_map_tokens,
-            mentioned_fnames, mentioned_idents
-        )
-        
-        self.map_cache[cache_key] = result
-        return result
-    
-    def get_ranked_tags_map_uncached(
-        self,
-        chat_fnames: List[str],
-        other_fnames: List[str],
-        max_map_tokens: int,
-        mentioned_fnames: Optional[Set[str]] = None,
-        mentioned_idents: Optional[Set[str]] = None
-    ) -> Tuple[Optional[str], FileReport]:
-        """Generate the ranked tags map without caching."""
         ranked_tags, file_report = self.get_ranked_tags(
             chat_fnames, other_fnames, mentioned_fnames, mentioned_idents
         )
         
-        if not ranked_tags:
-            return None, file_report
-        
-        # Filter important files
-        important_files = filter_important_files(
-            [self.get_rel_fname(f) for f in other_fnames]
-        )
-        
-        # Binary search to find the right number of tags
-        chat_rel_fnames = set(self.get_rel_fname(f) for f in chat_fnames)
-        
         def try_tags(num_tags: int) -> Tuple[Optional[str], int]:
             if num_tags <= 0:
-                return None, 0
+                return "", 0
             
-            selected_tags = ranked_tags[:num_tags]
-            tree_output = self.to_tree(selected_tags, chat_rel_fnames)
+            # Take the top num_tags
+            these_tags = ranked_tags[:num_tags]
             
-            if not tree_output:
-                return None, 0
+            # Group by file to build tree
+            chat_rel_fnames = set(self.get_rel_fname(f) for f in chat_fnames)
+            map_content = self.to_tree(these_tags, chat_rel_fnames)
             
-            tokens = self.token_count(tree_output)
-            return tree_output, tokens
+            # Count tokens
+            tokens = self.token_count(map_content)
+            return map_content, tokens
+
+        # Binary search for the right number of tags
+        lo = 0
+        hi = len(ranked_tags)
+        best_map = None
         
-        # Binary search for optimal number of tags
-        left, right = 0, len(ranked_tags)
-        best_tree = None
-        
-        while left <= right:
-            mid = (left + right) // 2
-            tree_output, tokens = try_tags(mid)
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            map_content, tokens = try_tags(mid)
             
-            if tree_output and tokens <= max_map_tokens:
-                best_tree = tree_output
-                left = mid + 1
+            if tokens <= max_map_tokens:
+                best_map = map_content
+                lo = mid + 1
             else:
-                right = mid - 1
+                hi = mid - 1
         
-        return best_tree, file_report
-    
-    def get_repo_map(
-        self,
-        chat_files: List[str] = None,
-        other_files: List[str] = None,
-        mentioned_fnames: Optional[Set[str]] = None,
-        mentioned_idents: Optional[Set[str]] = None,
-        force_refresh: bool = False
-    ) -> Tuple[Optional[str], FileReport]:
-        """Generate the repository map with file report."""
-        if chat_files is None:
-            chat_files = []
-        if other_files is None:
-            other_files = []
-            
-        # Create empty report for error cases
-        empty_report = FileReport({}, 0, 0, 0)
-        
-        if self.max_map_tokens <= 0 or not other_files:
-            return None, empty_report
-        
-        # Adjust max_map_tokens if no chat files
-        max_map_tokens = self.max_map_tokens
-        if not chat_files and self.max_context_window:
-            padding = 1024
-            available = self.max_context_window - padding
-            max_map_tokens = min(
-                max_map_tokens * self.map_mul_no_files,
-                available
-            )
-        
-        try:
-            # get_ranked_tags_map returns (map_string, file_report)
-            map_string, file_report = self.get_ranked_tags_map(
-                chat_files, other_files, max_map_tokens,
-                mentioned_fnames, mentioned_idents, force_refresh
-            )
-        except RecursionError:
-            self.output_handlers['error']("Disabling repo map, git repo too large?")
-            self.max_map_tokens = 0
-            return None, FileReport({}, 0, 0, 0)  # Ensure consistent return type
-        
-        if map_string is None:
-            print("map_string is None")
-            return None, file_report
-        
-        if self.verbose:
-            tokens = self.token_count(map_string)
-            self.output_handlers['info'](f"Repo-map: {tokens / 1024:.1f} k-tokens")
-        
-        # Format final output
-        other = "other " if chat_files else ""
-        
-        if self.repo_content_prefix:
-            repo_content = self.repo_content_prefix.format(other=other)
-        else:
-            repo_content = ""
-        
-        repo_content += map_string
-        
-        return repo_content, file_report
+        self.map_cache[cache_key] = (best_map, file_report)
+        return best_map, file_report

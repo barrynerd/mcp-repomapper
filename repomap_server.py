@@ -132,7 +132,7 @@ async def repo_map(
     abs_chat_files_set = set(abs_chat_files)
     abs_other_files = [f for f in abs_other_files if f not in abs_chat_files_set]
 
-    # 4. Instantiate and run RepoMap
+# 4. Instantiate and run RepoMap
     try:
         repo_mapper = RepoMap(
             map_tokens=token_limit,
@@ -149,14 +149,29 @@ async def repo_map(
         return {"error": f"Failed to initialize RepoMap: {str(e)}"}
 
     try:
+        # Intercept and filter the file array to block untracked data paths and minified noise
+        filtered_other_files = [
+            f for f in abs_other_files 
+            if "data/" not in str(f) and ".min.js" not in str(f)
+        ]
+
         map_content, file_report = await asyncio.to_thread(
-            repo_mapper.get_repo_map,
-            chat_files=abs_chat_files,
-            other_files=abs_other_files,
+            repo_mapper.get_ranked_tags_map,
+            chat_fnames=abs_chat_files,
+            other_fnames=filtered_other_files, # Pass the filtered list
+            max_map_tokens=token_limit,
             mentioned_fnames=mentioned_fnames_set,
             mentioned_idents=mentioned_idents_set,
             force_refresh=force_refresh
         )
+        
+        if map_content:
+            import re
+            # 1. Swap mutating line numbers for static pipes
+            map_content = re.sub(r'^(\s*)\d+:', r'\1|', map_content, flags=re.M)
+            
+            # 2. Wipe out the volatile Rank Value lines entirely to lock down prompt cache byte-matching
+            map_content = re.sub(r'\(Rank value: \d+\.\d+\)\n+', '', map_content)
         
         # Convert FileReport to dictionary for JSON serialization
         report_dict = {
@@ -173,7 +188,7 @@ async def repo_map(
     except Exception as e:
         log.exception(f"Error generating repository map for project '{project_root}': {e}")
         return {"error": f"Error generating repository map: {str(e)}"}
-    
+        
 @mcp.tool()
 async def search_identifiers(
     project_root: str,
